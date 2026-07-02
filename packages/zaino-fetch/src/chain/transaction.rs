@@ -1288,6 +1288,22 @@ mod tests {
                 "Version mismatch for v1 transaction #{i}"
             );
 
+            assert_eq!(
+                parsed_tx.tx_id(),
+                vector.txid,
+                "TXID mismatch for v1 transaction #{i}"
+            );
+
+            assert!(
+                parsed_tx.shielded_spends().is_empty(),
+                "v1 transaction #{i} should not have Sapling spends"
+            );
+
+            assert!(
+                parsed_tx.orchard_actions().is_empty(),
+                "v1 transaction #{i} should not have Orchard actions"
+            );
+
             // Verify transaction properties match test vector expectations
             assert_eq!(
                 parsed_tx.raw_transaction.transparent_inputs.len(),
@@ -1340,6 +1356,22 @@ mod tests {
                 "Version mismatch for v2 transaction #{i}"
             );
 
+            assert_eq!(
+                parsed_tx.tx_id(),
+                vector.txid,
+                "TXID mismatch for v2 transaction #{i}"
+            );
+
+            assert!(
+                parsed_tx.shielded_spends().is_empty(),
+                "v2 transaction #{i} should not have Sapling spends"
+            );
+
+            assert!(
+                parsed_tx.orchard_actions().is_empty(),
+                "v2 transaction #{i} should not have Orchard actions"
+            );
+
             // Verify transaction properties match test vector expectations
             assert_eq!(
                 parsed_tx.raw_transaction.transparent_inputs.len(),
@@ -1390,6 +1422,22 @@ mod tests {
             assert_eq!(
                 parsed_tx.raw_transaction.version, 3,
                 "Version mismatch for v3 transaction #{i}"
+            );
+
+            assert_eq!(
+                parsed_tx.tx_id(),
+                vector.txid,
+                "TXID mismatch for v3 transaction #{i}"
+            );
+
+            assert!(
+                parsed_tx.shielded_spends().is_empty(),
+                "v3 transaction #{i} should not have Sapling spends"
+            );
+
+            assert!(
+                parsed_tx.orchard_actions().is_empty(),
+                "v3 transaction #{i} should not have Orchard actions"
             );
 
             // Verify transaction properties match test vector expectations
