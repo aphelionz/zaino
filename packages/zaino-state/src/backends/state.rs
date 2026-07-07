@@ -172,6 +172,70 @@ impl Status for StateService {
 }
 
 // #[allow(deprecated)]
+/// Rebuild a Regtest network's activation schedule from the validator under
+/// test, so the two agree.
+///
+/// `zainod.toml` only names the network (`network = 'Regtest'`), so a
+/// `Network::Regtest`'s activation heights come from a compiled-in default.
+/// The StateService validates blocks against them, so a validator running a
+/// different regtest schedule (e.g. NU6 at height 3, not the default 2) would
+/// otherwise stall its sync at the first block whose consensus rules diverge.
+/// Mainnet/Testnet heights are protocol constants and pass through unchanged.
+async fn network_from_validator(
+    rpc_client: &JsonRpSeeConnector,
+    configured: zaino_common::Network,
+) -> Result<zaino_common::Network, StateServiceError> {
+    let zaino_common::Network::Regtest(base) = configured else {
+        return Ok(configured);
+    };
+    let info = rpc_client.get_blockchain_info().await?;
+    let heights = regtest_heights_from_upgrades(base, info.upgrades.into_values());
+    Ok(zaino_common::Network::Regtest(heights))
+}
+
+/// Overlay the validator's reported activation heights onto `base`.
+///
+/// `getblockchaininfo` reports every upgrade carrying a consensus branch id
+/// (Overwinter onward, pending ones included) but not BeforeOverwinter, whose
+/// regtest floor is kept from `base`. The branch-id'd fields are cleared first
+/// so an upgrade the validator doesn't run reads as absent rather than
+/// retaining a stale default.
+fn regtest_heights_from_upgrades(
+    base: zaino_common::ActivationHeights,
+    upgrades: impl IntoIterator<Item = zebra_rpc::methods::NetworkUpgradeInfo>,
+) -> zaino_common::ActivationHeights {
+    use zebra_chain::parameters::NetworkUpgrade;
+
+    let mut heights = zaino_common::ActivationHeights {
+        nu5: None,
+        nu6: None,
+        nu6_1: None,
+        nu6_2: None,
+        nu6_3: None,
+        nu7: None,
+        ..base
+    };
+    for upgrade in upgrades {
+        let (name, height, _status) = upgrade.into_parts();
+        let h = Some(height.0);
+        match name {
+            NetworkUpgrade::Genesis | NetworkUpgrade::BeforeOverwinter => {}
+            NetworkUpgrade::Overwinter => heights.overwinter = h,
+            NetworkUpgrade::Sapling => heights.sapling = h,
+            NetworkUpgrade::Blossom => heights.blossom = h,
+            NetworkUpgrade::Heartwood => heights.heartwood = h,
+            NetworkUpgrade::Canopy => heights.canopy = h,
+            NetworkUpgrade::Nu5 => heights.nu5 = h,
+            NetworkUpgrade::Nu6 => heights.nu6 = h,
+            NetworkUpgrade::Nu6_1 => heights.nu6_1 = h,
+            NetworkUpgrade::Nu6_2 => heights.nu6_2 = h,
+            NetworkUpgrade::Nu6_3 => heights.nu6_3 = h,
+            NetworkUpgrade::Nu7 => heights.nu7 = h,
+        }
+    }
+    heights
+}
+
 impl ZcashService for StateService {
     const BACKEND_TYPE: BackendType = BackendType::State;
 
@@ -180,7 +244,7 @@ impl ZcashService for StateService {
 
     /// Initializes a new StateService instance and starts sync process.
     #[instrument(name = "StateService::spawn", skip(config), fields(network = %config.common.network))]
-    async fn spawn(config: StateServiceConfig) -> Result<Self, StateServiceError> {
+    async fn spawn(mut config: StateServiceConfig) -> Result<Self, StateServiceError> {
         info!(
             rpc_address = %config.common.validator_rpc_address,
             network = %config.common.network,
@@ -194,6 +258,11 @@ impl ZcashService for StateService {
             config.common.validator_cookie_path.clone(),
         )
         .await?;
+
+        // Reconcile the regtest schedule against the validator before anything
+        // downstream reads `config.common.network`.
+        config.common.network =
+            network_from_validator(&rpc_client, config.common.network).await?;
 
         let zebra_build_data = rpc_client.get_info().await?;
 
@@ -731,6 +800,7 @@ impl StateServiceSubscriber {
                 let state_2 = state.clone();
                 let state_3 = state.clone();
                 let state_4 = state.clone();
+                let state_5 = state.clone();
 
                 let blockandsize_future = {
                     let req = ReadRequest::BlockAndSize(hash_or_height);
@@ -740,6 +810,16 @@ impl StateServiceSubscriber {
                     let req = ReadRequest::OrchardTree(hash_or_height);
                     async move {
                         state_2
+                            .clone()
+                            .ready()
+                            .and_then(|service| service.call(req))
+                            .await
+                    }
+                };
+                let ironwood_future = {
+                    let req = ReadRequest::IronwoodTree(hash_or_height);
+                    async move {
+                        state_5
                             .clone()
                             .ready()
                             .and_then(|service| service.call(req))
@@ -757,9 +837,10 @@ impl StateServiceSubscriber {
                             .await
                     }
                 };
-                let (fullblock, orchard_tree_response, header, block_info) = futures::join!(
+                let (fullblock, orchard_tree_response, ironwood_tree_response, header, block_info) = futures::join!(
                     blockandsize_future,
                     orchard_future,
+                    ironwood_future,
                     StateServiceSubscriber::get_block_header_inner(
                         &state_3,
                         network,
@@ -792,7 +873,7 @@ impl StateServiceSubscriber {
                                             TransactionObject::from_transaction(
                                                 transaction.clone(),
                                                 Some(header_obj.height()),
-                                                Some(header_obj.confirmations() as u32),
+                                                Some(header_obj.confirmations()),
                                                 network,
                                                 DateTime::<Utc>::from_timestamp(
                                                     header_obj.time(),
@@ -840,8 +921,18 @@ impl StateServiceSubscriber {
                     _otherwise => None,
                 };
 
-                let trees =
-                    GetBlockTrees::new(header_obj.sapling_tree_size(), orchard_tree.count());
+                let ironwood_tree_response = ironwood_tree_response?;
+                let ironwood_tree = expected_read_response!(ironwood_tree_response, IronwoodTree)
+                    .ok_or(StateServiceError::RpcError(RpcError::new_from_legacycode(
+                        LegacyCode::Misc,
+                        "missing ironwood tree",
+                    )))?;
+
+                let trees = GetBlockTrees::new(
+                    header_obj.sapling_tree_size(),
+                    orchard_tree.count(),
+                    ironwood_tree.count(),
+                );
 
                 let (chain_supply, value_pools) = (
                     GetBlockchainInfoBalance::chain_supply(*block_info.value_pools()),
@@ -1789,11 +1880,12 @@ impl ZcashIndexer for StateServiceSubscriber {
 
         let (height, confirmations, block_hash, in_best_chain) = match best_chain_location {
             Some(BestChainLocation::Block(block_hash, height)) => {
-                let confirmations = snapshot
+                let confirmations: i64 = snapshot
                     .max_serviceable_height()
                     .0
                     .saturating_sub(height.0)
-                    .saturating_add(1);
+                    .saturating_add(1)
+                    .into();
 
                 (
                     Some(zebra_chain::block::Height::from(height)),
@@ -2979,6 +3071,34 @@ mod tests {
         assert_eq!(
             classify_byte_relation(&original, &garbage),
             ByteRelation::Unrecognized,
+        );
+    }
+
+    #[test]
+    fn regtest_heights_track_the_validator_over_the_default() {
+        use zebra_chain::block::Height;
+        use zebra_chain::parameters::NetworkUpgrade;
+        use zebra_rpc::methods::{NetworkUpgradeInfo, NetworkUpgradeStatus};
+
+        // The default base activates NU6/NU6.1/NU6.2 at height 2; the validator
+        // reports a staggered schedule and doesn't run NU6.2.
+        let upgrades = [
+            (NetworkUpgrade::Canopy, 1),
+            (NetworkUpgrade::Nu5, 2),
+            (NetworkUpgrade::Nu6, 3),
+            (NetworkUpgrade::Nu6_1, 6),
+        ]
+        .map(|(nu, h)| NetworkUpgradeInfo::from_parts(nu, Height(h), NetworkUpgradeStatus::Active));
+
+        let base = zaino_common::ActivationHeights::default();
+        let heights = super::regtest_heights_from_upgrades(base, upgrades);
+
+        assert_eq!(heights.nu6, Some(3), "NU6 taken from the validator");
+        assert_eq!(heights.nu6_1, Some(6), "NU6.1 taken from the validator");
+        assert_eq!(heights.nu6_2, None, "NU6.2 cleared, not the stale default");
+        assert_eq!(
+            heights.before_overwinter, base.before_overwinter,
+            "BeforeOverwinter kept from base — getblockchaininfo never reports it",
         );
     }
 }
