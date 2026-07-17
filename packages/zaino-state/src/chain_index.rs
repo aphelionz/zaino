@@ -880,6 +880,9 @@ impl<Source: BlockchainSource> NodeBackedChainIndex<Source> {
             let mut current_backoff = timings.initial_backoff;
             #[cfg(feature = "prometheus")]
             let mut has_reached_tip = false;
+            // Unconditional (unlike the prometheus-gated `has_reached_tip`): gates
+            // the startup grace period on the failure path below.
+            let mut synced_once = false;
 
             loop {
                 let source = source.clone();
@@ -978,6 +981,7 @@ impl<Source: BlockchainSource> NodeBackedChainIndex<Source> {
                         consecutive_failures = 0;
                         current_backoff = timings.initial_backoff;
                         status.store(StatusType::Ready);
+                        synced_once = true;
                         #[cfg(feature = "prometheus")]
                         {
                             metrics::counter!(SYNC_ITERATIONS_TOTAL).increment(1);
@@ -1014,7 +1018,23 @@ impl<Source: BlockchainSource> NodeBackedChainIndex<Source> {
                             metrics::histogram!(SYNC_ITERATION_DURATION_SECONDS)
                                 .record(iteration_start.elapsed().as_secs_f64());
                         }
-                        if consecutive_failures >= timings.max_consecutive_failures {
+                        // Until the first successful sync, the backing validator
+                        // may still be performing its own initial sync
+                        // (checkpoint-syncing from scratch) and cannot answer
+                        // best-chain / spend queries consistently; those failures are
+                        // transient and clear once it catches up. Stay patient during
+                        // that window, then hold the standard budget so a genuine
+                        // sustained failure AFTER a first success still escalates.
+                        // Gating on `has_reached_tip` covers the whole
+                        // startup-transient class without matching on error text; in
+                        // the embedded-index case (zallet) a give-up otherwise takes
+                        // the whole wallet process down.
+                        let failure_budget = if synced_once {
+                            timings.max_consecutive_failures
+                        } else {
+                            timings.max_consecutive_failures.saturating_mul(12)
+                        };
+                        if consecutive_failures >= failure_budget {
                             #[cfg(feature = "prometheus")]
                             metrics::counter!(SYNC_ERRORS_TOTAL, "severity" => "critical")
                                 .increment(1);
@@ -1028,7 +1048,7 @@ impl<Source: BlockchainSource> NodeBackedChainIndex<Source> {
                         }
                         tracing::warn!(
                             consecutive_failures,
-                            max = timings.max_consecutive_failures,
+                            max = failure_budget,
                             backoff = ?current_backoff,
                             ?e,
                             "sync loop iteration failed, retrying"
